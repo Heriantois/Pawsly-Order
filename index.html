@@ -2242,7 +2242,14 @@ setInterval(async ()=>{
   S.askedFor = v;                                          // reported on screen if it fails
   if(vn && vn.active !== false) S.venueCode = vn.code;     // inactive QR stops taking orders
   else if(vn) S.closedVenue = vn.name;
-  if(location.hash.includes('partner')) S.route='partner';
+  // Staff entry links: #hq (admin), #partner (old link, still works), or #<branch>
+  // such as #paws -- the branch's code or name, lower case. They all open the same
+  // sign-in page; what a person sees afterwards is decided by their login, not the link.
+  const h = decodeURIComponent(location.hash.replace(/^#\/?/, '')).split('&')[0].trim().toLowerCase();
+  const isBranchLink = !!h && !h.includes('=') && (
+    ['partner','paws'].includes(h) ||
+    DB.venues.some(x => String(x.code).toLowerCase()===h || String(x.name).trim().toLowerCase()===h));
+  if(location.hash.includes('partner') || isBranchLink) S.route='partner';
   if(location.hash.includes('hq')) S.route='hq';
   render();
   poll();
