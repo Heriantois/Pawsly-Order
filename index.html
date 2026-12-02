@@ -423,6 +423,7 @@ hr.sep{border:none;border-top:2px dashed var(--line);margin:18px 0}
 .inline{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .lvl{font-size:12.5px;color:var(--text-soft);margin:6px 0 0}
 .logo img{max-width:86vw;height:auto}
+@media(prefers-color-scheme:dark){.logo img{filter:brightness(0) invert(.94)}}   /* the green logo vanishes on the dark page: draw it light */
 .logo{margin-bottom:6px}
 .promo{
   background:var(--marigold);border-radius:var(--r-m);padding:13px 18px;margin:14px 0 2px;
@@ -430,6 +431,18 @@ hr.sep{border:none;border-top:2px dashed var(--line);margin:18px 0}
 }
 .promo b{display:block;font-family:var(--display);font-weight:800;font-size:19px;color:#12351F;line-height:1.15}
 .promo span{display:block;font-size:13px;font-weight:600;color:#3A2A08;margin-top:2px}
+.promos{margin:12px 0 4px}
+.promo-track{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.promo-track::-webkit-scrollbar{display:none}
+.pslide{flex:0 0 100%;box-sizing:border-box;scroll-snap-align:start;border-radius:var(--r-m);overflow:hidden;display:block;text-decoration:none}
+.pslide.ptext{background:var(--ink);color:var(--pill-text);border:2px solid var(--ink);padding:16px 18px;display:flex;flex-direction:column;gap:5px;text-align:left}
+.pslide.ptext b{font-family:var(--display);font-weight:800;font-size:20px;line-height:1.15}
+.pslide.ptext span{font-size:14.5px;font-weight:600;line-height:1.35}
+.pslide .ptag{align-self:flex-start;background:var(--marigold);color:#12351F;font-weight:900;font-size:11.5px;letter-spacing:.1em;padding:3px 10px;border-radius:999px}
+.pslide img{display:block;width:100%;aspect-ratio:2/1;object-fit:cover;background:var(--bone)}
+.pdots{display:flex;justify-content:center;gap:8px;margin-top:9px}
+.pdots i{width:8px;height:8px;border-radius:50%;background:var(--line-strong)}
+.pdots i[aria-current="true"]{background:var(--ink)}
 .xbgrid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(238px,1fr))}
 .xbgrid .xb{max-width:none}
 
@@ -502,6 +515,41 @@ function logoMark(size, suffix){
     ? `<img src="${esc(BRAND.logo)}" alt="${esc(BRAND.name)}" style="height:${size}px;width:auto;vertical-align:middle">`
     : `<span class="paws">\u{1F43E} \u{1F43E}</span>${esc(BRAND.name)}`) + tail;
 }
+
+/* ---------- promotions (the slot under "Freshly cooked") ----------
+   One item now; add more objects and it becomes a swipeable carousel with dots.
+     img      photo or designed banner next to index.html, e.g. 'promo-1.jpg' (about 1200 x 600).
+              When set, the image IS the banner (put any words inside the picture); alt is its description.
+              Leave '' for a text banner made from tag / title / text.
+     link     optional web address opened when the banner is tapped
+     branches optional list of branch codes or names (lower case) that should see it. [] = everyone. */
+const PROMOS = [
+  { id:'boost', tag:'ADD-ON', title:'Boost the bowl',
+    text:'Add Pawsly Potion (salmon oil and eggshell powder) from Rp 3,000.',
+    img:'', alt:'', link:'', branches:[] },
+];
+function promoHtml(v){
+  const code = v ? String(v.code||'').toLowerCase() : '', name = v ? String(v.name||'').trim().toLowerCase() : '';
+  const list = PROMOS.filter(p => !(p.branches||[]).length || p.branches.some(b => [code,name].includes(String(b).toLowerCase())));
+  if(!list.length) return '';
+  const slide = p => {
+    const inner = p.img
+      ? `<img src="${esc(p.img)}" alt="${esc(p.alt || p.title || 'Promotion')}" loading="lazy">`
+      : `${p.tag?`<span class="ptag">${esc(p.tag)}</span>`:''}<b>${esc(p.title||'')}</b><span>${esc(p.text||'')}</span>`;
+    const cls = 'pslide' + (p.img ? '' : ' ptext');
+    return p.link ? `<a class="${cls}" href="${esc(p.link)}" target="_blank" rel="noopener">${inner}</a>` : `<div class="${cls}">${inner}</div>`;
+  };
+  return `<section class="promos" aria-label="Promotions">
+    <div class="promo-track">${list.map(slide).join('')}</div>
+    ${list.length>1 ? `<div class="pdots" aria-hidden="true">${list.map((_,i)=>`<i aria-current="${i===0}"></i>`).join('')}</div>` : ''}
+  </section>`;
+}
+document.addEventListener('scroll', e => {          // keeps the dots in step with the swipe
+  const t = e.target;
+  if(!t || !t.classList || !t.classList.contains('promo-track')) return;
+  const i = Math.round(t.scrollLeft / (t.clientWidth + 12));
+  t.parentElement.querySelectorAll('.pdots i').forEach((d,k) => d.setAttribute('aria-current', String(k===i)));
+}, true);
 
 /* ---------- catalogue ---------- */
 const SIZES = [
@@ -1129,6 +1177,7 @@ function viewMenu(){
       <h2 class="h1">Build your dog's bowl</h2>
       <p class="lede">Fresh Ingredients, Cook on the spot, Choose your portion and Mix it</p>
       <div class="promo"><b>${esc(BRAND.promoTitle)}</b><span>${esc(BRAND.promoLine)}</span></div>
+      ${promoHtml(v)}
     </header>
 
     ${S.bowls.length ? `<div class="card" style="margin-bottom:14px">
@@ -1880,9 +1929,7 @@ function viewHQ(){
     <div class="card">
       <label class="field"><span>Base address for QR codes <em>— paste the public URL after deploying</em></span>
         <input type="text" id="baseUrl" value="${esc(DB.config.baseUrl||'')}"></label>
-      <label class="field"><span>WhatsApp notification endpoint <em>— the Cloudflare Worker URL, not your Fonnte token</em></span>
-        <input type="text" id="notifyUrl" placeholder="https://pawsly-wa.xxx.workers.dev" value="${esc(DB.config.notifyUrl||'')}"></label>
-      <p class="lvl">${STORE.mode==='cloud' ? (DB.config.notifyUrl?'Notifications are on for new orders.':'Leave empty if you are not using Fonnte yet.') : 'WhatsApp notifications need a Supabase connection first.'}</p>
+      <p class="lvl"><b>WhatsApp alerts:</b> every new order is sent to Pawsly's WhatsApp by the server (Fonnte). There is nothing to set here.</p>
       <div class="inline">
         <button class="btn ghost sm" id="saveBase">Save settings</button>
         <button class="btn ghost sm" id="csvAll">Download all orders as CSV</button>
@@ -2125,7 +2172,6 @@ document.addEventListener('click', async (e)=>{
     }
     case 'saveBase':
       DB.config.baseUrl = $('#baseUrl').value.trim();
-      DB.config.notifyUrl = $('#notifyUrl').value.trim().replace(/\/+$/,'');
       STORE.saveCfg(); render(); toast('Settings saved'); break;
     case 'veSave': {
       const v = venue(S.editVenue); if(!v) break;
