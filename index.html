@@ -765,7 +765,7 @@ const CFGK = 'pawsly:cfg';
 const SESS = 'pawsly:sess';
 const ORDER_COLS = 'id,code,venue_code,created_at,size,size_name,pick,addons,snacks,fulfil,fee,'
                  + 'payment,payment_label,collect,status,cust_name,dog_name,phone_mask,note,'
-                 + 'subtotal,total,uniq,pay_total,rate,commission,settled,notified';
+                 + 'subtotal,total,uniq,pay_total,rate,commission,settled,notified,paid';
 
 const maskPhone = p => { const d=String(p||'').replace(/\D/g,''); return d.length>3 ? '\u2022\u2022\u2022\u2022'+d.slice(-4) : ''; };
 
@@ -788,7 +788,7 @@ const fromRowOrder = r => ({
   cust:{ name:r.cust_name||'', dog:r.dog_name||'', phone:r.phone_mask||'' },
   note:r.note||'', subtotal:r.subtotal||0, total:r.total||0,
   uniq:r.uniq||0, payTotal:r.pay_total||r.total||0,
-  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified,
+  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:!!r.paid,
 });
 
 const STORE = {
@@ -971,6 +971,19 @@ const STORE = {
     if(this.mode!=='cloud') return this.persist();
     try{ await this.api('orders?id=eq.'+encodeURIComponent(id), { method:'PATCH', body:JSON.stringify({ settled:true }) }); }
     catch(e){ toast('Server update failed: '+e.message); }
+  },
+  /* Marks one order as paid. This is what triggers the WhatsApp payment alerts
+     (admin + customer) through the Supabase webhook. alsoSettle is used by the
+     HQ "Received" button; cashier cash orders are only marked paid. */
+  async payOrder(id, alsoSettle){
+    const o = DB.orders.find(x=>x.id===id); if(!o) return;
+    const prev = { paid:o.paid, settled:o.settled };
+    o.paid = true; if(alsoSettle) o.settled = true;
+    if(this.mode!=='cloud') return this.persist();
+    const patch = { paid:true, paid_at:new Date().toISOString() };
+    if(alsoSettle) patch.settled = true;
+    try{ await this.api('orders?id=eq.'+encodeURIComponent(id), { method:'PATCH', body:JSON.stringify(patch) }); }
+    catch(e){ o.paid = prev.paid; o.settled = prev.settled; toast('Could not mark as paid: '+e.message); }
   },
   async deleteVenue(code){
     DB.venues = DB.venues.filter(v=>v.code!==code);
@@ -1747,9 +1760,10 @@ function viewStaff(){
         ${(o.snacks||[]).length ? `<p class="bowlline" style="margin:0 0 4px"><b>Treats:</b> ${esc(o.snacks.map(x=>x.label+' ×'+x.qty).join(', '))}</p>` : ''}
         ${o.note ? `<p class="bowlline" style="margin:0 0 4px"><b>Note:</b> ${esc(o.note)}</p>` : ''}
         <div class="row" style="margin-top:8px;align-items:center">
-          <span>${o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
+          <span>${o.paid ? '<span class="chip paid">Paid</span>' : o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
           <span style="font-weight:900;font-size:17px">${rp(o.total)}</span>
         </div>
+        ${o.collect==='venue' && !o.paid ? `<button class="btn gold block sm" style="margin-top:10px" data-cashpaid="${esc(o.id)}">Mark as paid</button>` : ''}
       </div>`).join('')
       : `<div class="card"><div class="empty"><b>No orders yet today</b>New orders appear here by themselves.</div></div>`}
     <p class="foot">Updates every 20 seconds.</p>
@@ -2096,7 +2110,8 @@ document.addEventListener('click', async (e)=>{
   if(d.tab){ S.tab = d.tab; render(); return; }
   if(d.edit){ S.editVenue = (S.editVenue===d.edit ? null : d.edit); render(); return; }
   if(d.print){ printBanner(d.print); return; }
-  if(d.paid){ await STORE.settleOrder(d.paid); render(); toast('Marked received'); return; }
+  if(d.paid){ await STORE.payOrder(d.paid, true); render(); toast('Marked received'); return; }
+  if(d.cashpaid){ await STORE.payOrder(d.cashpaid, false); render(); toast('Marked as paid'); return; }
 
   switch(b.id){
     case 'addBowl':    if(commitBowl()){ render(); window.scrollTo(0,0); toast('Bowl added to your basket'); } break;
