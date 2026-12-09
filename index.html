@@ -788,7 +788,7 @@ const fromRowOrder = r => ({
   cust:{ name:r.cust_name||'', dog:r.dog_name||'', phone:r.phone_mask||'' },
   note:r.note||'', subtotal:r.subtotal||0, total:r.total||0,
   uniq:r.uniq||0, payTotal:r.pay_total||r.total||0,
-  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified,
+  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:false,
 });
 
 const STORE = {
@@ -922,6 +922,8 @@ const STORE = {
       let orders = [];
       if(this.signedIn){
         orders = (await this.api('orders?select='+ORDER_COLS+'&order=created_at.asc&limit=5000', this.read)).map(fromRowOrder);
+        const pid = await this.paidIds();
+        if(pid) orders.forEach(o=>{ o.paid = pid.has(o.id); });
       }
       return { venues, orders };
     }
@@ -972,6 +974,24 @@ const STORE = {
     try{ await this.api('orders?id=eq.'+encodeURIComponent(id), { method:'PATCH', body:JSON.stringify({ settled:true }) }); }
     catch(e){ toast('Server update failed: '+e.message); }
   },
+  /* Paid status is read separately and is optional: if the paid column or its
+     permission is missing, this returns null and the dashboards load as before. */
+  async paidIds(){
+    try{ const rows = await this.api('orders?select=id&paid=eq.true&limit=5000', this.read); return new Set(rows.map(r=>r.id)); }
+    catch(e){ return null; }
+  },
+  /* Marks one order as paid. The Supabase update webhook then makes the Worker send
+     the WhatsApp paid alerts (admin + customer). Returns null on success, or an
+     error text. It never touches the existing settled flag. */
+  async payOrder(id){
+    const o = DB.orders.find(x=>x.id===id); if(!o) return 'order not found';
+    const was = o.paid; o.paid = true;
+    if(this.mode!=='cloud'){ await this.persist(); return null; }
+    try{
+      await this.api('orders?id=eq.'+encodeURIComponent(id), { method:'PATCH', body:JSON.stringify({ paid:true, paid_at:new Date().toISOString() }) });
+      return null;
+    }catch(e){ o.paid = was; return e.message; }
+  },
   async deleteVenue(code){
     DB.venues = DB.venues.filter(v=>v.code!==code);
     if(this.mode!=='cloud') return this.persist();
@@ -1012,7 +1032,13 @@ function poll(){
     if(document.querySelector('input:focus, textarea:focus')) return;
     try{
       const rows = await STORE.api('orders?select='+ORDER_COLS+'&order=created_at.asc&limit=5000', STORE.read);
-      if(rows.length !== DB.orders.length){ DB.orders = rows.map(fromRowOrder); render(); }
+      const pid = await STORE.paidIds();
+      const paidBefore = DB.orders.filter(o=>o.paid).length;
+      if(rows.length !== DB.orders.length || (pid && pid.size !== paidBefore)){
+        DB.orders = rows.map(fromRowOrder);
+        if(pid) DB.orders.forEach(o=>{ o.paid = pid.has(o.id); });
+        render();
+      }
     }catch(e){}
   }, 20000);
 }
@@ -1747,9 +1773,10 @@ function viewStaff(){
         ${(o.snacks||[]).length ? `<p class="bowlline" style="margin:0 0 4px"><b>Treats:</b> ${esc(o.snacks.map(x=>x.label+' ×'+x.qty).join(', '))}</p>` : ''}
         ${o.note ? `<p class="bowlline" style="margin:0 0 4px"><b>Note:</b> ${esc(o.note)}</p>` : ''}
         <div class="row" style="margin-top:8px;align-items:center">
-          <span>${o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
+          <span>${o.paid ? '<span class="chip paid">Paid</span>' : o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
           <span style="font-weight:900;font-size:17px">${rp(o.total)}</span>
         </div>
+        ${o.collect==='venue' && !o.paid ? `<button class="btn gold block sm" style="margin-top:10px" data-cashpaid="${esc(o.id)}">Mark as paid</button>` : ''}
       </div>`).join('')
       : `<div class="card"><div class="empty"><b>No orders yet today</b>New orders appear here by themselves.</div></div>`}
     <p class="foot">Updates every 20 seconds.</p>
@@ -2096,7 +2123,15 @@ document.addEventListener('click', async (e)=>{
   if(d.tab){ S.tab = d.tab; render(); return; }
   if(d.edit){ S.editVenue = (S.editVenue===d.edit ? null : d.edit); render(); return; }
   if(d.print){ printBanner(d.print); return; }
-  if(d.paid){ await STORE.settleOrder(d.paid); render(); toast('Marked received'); return; }
+  if(d.paid){
+    await STORE.settleOrder(d.paid);                 // unchanged original behaviour
+    const err = await STORE.payOrder(d.paid);        // new: triggers the WhatsApp paid alerts
+    render(); toast(err ? 'Saved as received, but the paid alert was not triggered: '+err : 'Marked received'); return;
+  }
+  if(d.cashpaid){
+    const err = await STORE.payOrder(d.cashpaid);
+    render(); toast(err ? 'Could not mark as paid: '+err : 'Marked as paid'); return;
+  }
 
   switch(b.id){
     case 'addBowl':    if(commitBowl()){ render(); window.scrollTo(0,0); toast('Bowl added to your basket'); } break;
