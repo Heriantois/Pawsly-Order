@@ -988,7 +988,10 @@ const STORE = {
     const was = o.paid; o.paid = true;
     if(this.mode!=='cloud'){ await this.persist(); return null; }
     try{
-      await this.api('orders?id=eq.'+encodeURIComponent(id), { method:'PATCH', body:JSON.stringify({ paid:true, paid_at:new Date().toISOString() }) });
+      // Ask for the changed row back. Without this Supabase answers "ok" even when
+      // the database rules silently refuse the update (0 rows changed).
+      const rows = await this.api('orders?id=eq.'+encodeURIComponent(id)+'&select=id', { method:'PATCH', headers:{ Prefer:'return=representation' }, body:JSON.stringify({ paid:true, paid_at:new Date().toISOString() }) });
+      if(!rows || !rows.length){ o.paid = was; return 'the database refused the update (0 rows changed). Ask the owner to check the staff permission rule.'; }
       return null;
     }catch(e){ o.paid = was; return e.message; }
   },
