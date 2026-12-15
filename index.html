@@ -788,7 +788,7 @@ const fromRowOrder = r => ({
   cust:{ name:r.cust_name||'', dog:r.dog_name||'', phone:r.phone_mask||'' },
   note:r.note||'', subtotal:r.subtotal||0, total:r.total||0,
   uniq:r.uniq||0, payTotal:r.pay_total||r.total||0,
-  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:false,
+  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:false, ready:false,
 });
 
 const STORE = {
@@ -924,6 +924,8 @@ const STORE = {
         orders = (await this.api('orders?select='+ORDER_COLS+'&order=created_at.asc&limit=5000', this.read)).map(fromRowOrder);
         const pid = await this.paidIds();
         if(pid) orders.forEach(o=>{ o.paid = pid.has(o.id); });
+        const rid = await this.readyIds();
+        if(rid) orders.forEach(o=>{ o.ready = rid.has(o.id); });
       }
       return { venues, orders };
     }
@@ -995,6 +997,24 @@ const STORE = {
       return null;
     }catch(e){ o.paid = was; return e.message; }
   },
+  /* Ready status: optional and failure-proof, like paidIds(). */
+  async readyIds(){
+    try{ const rows = await this.api('orders?select=id&ready=eq.true&limit=5000', this.read); return new Set(rows.map(r=>r.id)); }
+    catch(e){ return null; }
+  },
+  /* Marks a PAID order as ready. The Supabase update webhook then makes the Worker
+     send the customer their "ready" WhatsApp (text depends on the branch).
+     Returns null on success, or an error text. */
+  async markReady(id){
+    const o = DB.orders.find(x=>x.id===id); if(!o) return 'order not found';
+    const was = o.ready; o.ready = true;
+    if(this.mode!=='cloud'){ await this.persist(); return null; }
+    try{
+      const rows = await this.api('orders?id=eq.'+encodeURIComponent(id)+'&select=id', { method:'PATCH', headers:{ Prefer:'return=representation' }, body:JSON.stringify({ ready:true, ready_at:new Date().toISOString() }) });
+      if(!rows || !rows.length){ o.ready = was; return 'the database refused the update (0 rows changed). Ask the owner to check the permission rule or the new ready columns.'; }
+      return null;
+    }catch(e){ o.ready = was; return e.message; }
+  },
   async deleteVenue(code){
     DB.venues = DB.venues.filter(v=>v.code!==code);
     if(this.mode!=='cloud') return this.persist();
@@ -1036,10 +1056,13 @@ function poll(){
     try{
       const rows = await STORE.api('orders?select='+ORDER_COLS+'&order=created_at.asc&limit=5000', STORE.read);
       const pid = await STORE.paidIds();
+      const rid = await STORE.readyIds();
       const paidBefore = DB.orders.filter(o=>o.paid).length;
-      if(rows.length !== DB.orders.length || (pid && pid.size !== paidBefore)){
+      const readyBefore = DB.orders.filter(o=>o.ready).length;
+      if(rows.length !== DB.orders.length || (pid && pid.size !== paidBefore) || (rid && rid.size !== readyBefore)){
         DB.orders = rows.map(fromRowOrder);
         if(pid) DB.orders.forEach(o=>{ o.paid = pid.has(o.id); });
+        if(rid) DB.orders.forEach(o=>{ o.ready = rid.has(o.id); });
         render();
       }
     }catch(e){}
@@ -1776,10 +1799,11 @@ function viewStaff(){
         ${(o.snacks||[]).length ? `<p class="bowlline" style="margin:0 0 4px"><b>Treats:</b> ${esc(o.snacks.map(x=>x.label+' ×'+x.qty).join(', '))}</p>` : ''}
         ${o.note ? `<p class="bowlline" style="margin:0 0 4px"><b>Note:</b> ${esc(o.note)}</p>` : ''}
         <div class="row" style="margin-top:8px;align-items:center">
-          <span>${o.paid ? '<span class="chip paid">Paid</span>' : o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
+          <span>${o.paid ? '<span class="chip paid">Paid</span>' + (o.ready ? ' <span class="chip neutral">Ready</span>' : '') : o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip neutral">${esc(o.paymentLabel)}</span>`}</span>
           <span style="font-weight:900;font-size:17px">${rp(o.total)}</span>
         </div>
         ${o.collect==='venue' && !o.paid ? `<button class="btn gold block sm" style="margin-top:10px" data-cashpaid="${esc(o.id)}">Mark as paid</button>` : ''}
+        ${o.paid && !o.ready ? `<button class="btn gold block sm" style="margin-top:10px" data-ready="${esc(o.id)}">Mark as ready</button>` : ''}
       </div>`).join('')
       : `<div class="card"><div class="empty"><b>No orders yet today</b>New orders appear here by themselves.</div></div>`}
     <p class="foot">Updates every 20 seconds.</p>
@@ -2134,6 +2158,10 @@ document.addEventListener('click', async (e)=>{
   if(d.cashpaid){
     const err = await STORE.payOrder(d.cashpaid);
     render(); toast(err ? 'Could not mark as paid: '+err : 'Marked as paid'); return;
+  }
+  if(d.ready){
+    const err = await STORE.markReady(d.ready);
+    render(); toast(err ? 'Could not mark as ready: '+err : 'Marked as ready. The customer is being notified'); return;
   }
 
   switch(b.id){
