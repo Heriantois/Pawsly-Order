@@ -704,6 +704,7 @@ let S = {               // view state
   snacks:{},                       // { snackId: qty }
   bowls:[],                        // basket: finished bowls [{size,pick,addons}]
   fulfil:FULFIL[0].id, payment:PAYMENTS[0].id, uniq:null, rep:{ venue:'all', days:'30' }, pw:false,
+  ob:{ venue:'all', status:'active', day:'today' }, hqTab:'orders', obLog:null, events:{}, activity:null, activityErr:false,
   cust:{name:'',phone:'',dog:''}, note:'',
   lastOrder:null, session:null, hq:false, tab:'today', editVenue:null, closedVenue:null, askedFor:'',
 };
@@ -788,7 +789,7 @@ const fromRowOrder = r => ({
   cust:{ name:r.cust_name||'', dog:r.dog_name||'', phone:r.phone_mask||'' },
   note:r.note||'', subtotal:r.subtotal||0, total:r.total||0,
   uniq:r.uniq||0, payTotal:r.pay_total||r.total||0,
-  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:false, ready:false,
+  rate:Number(r.rate)||0, commission:r.commission||0, settled:!!r.settled, notified:!!r.notified, paid:false, ready:false, accepted:false, done:false,
 });
 
 const STORE = {
@@ -926,6 +927,7 @@ const STORE = {
         if(pid) orders.forEach(o=>{ o.paid = pid.has(o.id); });
         const rid = await this.readyIds();
         if(rid) orders.forEach(o=>{ o.ready = rid.has(o.id); });
+        if(this.isHQ){ const st = await this.stageSets(); if(st) orders.forEach(o=>{ o.accepted = st.a.has(o.id); o.done = st.d.has(o.id); }); }
       }
       return { venues, orders };
     }
@@ -1015,6 +1017,35 @@ const STORE = {
       return null;
     }catch(e){ o.ready = was; return e.message; }
   },
+  /* ---- HQ orders board: accepted / done flags and the activity log (all optional and failure-proof) ---- */
+  async stageSets(){
+    try{
+      const rows = await this.api('orders?select=id,accepted,done&or=(accepted.eq.true,done.eq.true)&limit=5000', this.read);
+      const a = new Set(), d = new Set();
+      rows.forEach(r=>{ if(r.accepted) a.add(r.id); if(r.done) d.add(r.id); });
+      return { a, d };
+    }catch(e){ return null; }
+  },
+  /* key is 'accepted' or 'done'. Returns null on success, or an error text. */
+  async setStage(id, key){
+    const o = DB.orders.find(x=>x.id===id); if(!o) return 'order not found';
+    const was = o[key]; o[key] = true;
+    if(this.mode!=='cloud'){ await this.persist(); return null; }
+    try{
+      const body = {}; body[key] = true; body[key+'_at'] = new Date().toISOString();
+      const rows = await this.api('orders?id=eq.'+encodeURIComponent(id)+'&select=id', { method:'PATCH', headers:{ Prefer:'return=representation' }, body:JSON.stringify(body) });
+      if(!rows || !rows.length){ o[key] = was; return 'the database refused the update (0 rows changed). Check that the board setup SQL was run.'; }
+      return null;
+    }catch(e){ o[key] = was; return e.message; }
+  },
+  async loadEvents(orderId){
+    try{ S.events[orderId] = await this.api('order_events?select=*&order_id=eq.'+encodeURIComponent(orderId)+'&order=created_at.asc&limit=100', this.read); }
+    catch(e){ S.events[orderId] = null; }
+  },
+  async loadActivity(){
+    try{ S.activity = await this.api('order_events?select=*&order=created_at.desc&limit=100', this.read); S.activityErr = false; }
+    catch(e){ S.activity = []; S.activityErr = true; }
+  },
   async deleteVenue(code){
     DB.venues = DB.venues.filter(v=>v.code!==code);
     if(this.mode!=='cloud') return this.persist();
@@ -1057,12 +1088,15 @@ function poll(){
       const rows = await STORE.api('orders?select='+ORDER_COLS+'&order=created_at.asc&limit=5000', STORE.read);
       const pid = await STORE.paidIds();
       const rid = await STORE.readyIds();
+      const stg = STORE.isHQ ? await STORE.stageSets() : null;
       const paidBefore = DB.orders.filter(o=>o.paid).length;
       const readyBefore = DB.orders.filter(o=>o.ready).length;
-      if(rows.length !== DB.orders.length || (pid && pid.size !== paidBefore) || (rid && rid.size !== readyBefore)){
+      const stgBefore = DB.orders.filter(o=>o.accepted).length + DB.orders.filter(o=>o.done).length;
+      if(rows.length !== DB.orders.length || (pid && pid.size !== paidBefore) || (rid && rid.size !== readyBefore) || (stg && (stg.a.size + stg.d.size) !== stgBefore)){
         DB.orders = rows.map(fromRowOrder);
         if(pid) DB.orders.forEach(o=>{ o.paid = pid.has(o.id); });
         if(rid) DB.orders.forEach(o=>{ o.ready = rid.has(o.id); });
+        if(stg) DB.orders.forEach(o=>{ o.accepted = stg.a.has(o.id); o.done = stg.d.has(o.id); });
         render();
       }
     }catch(e){}
@@ -1851,9 +1885,156 @@ function bannerArt(v, id='xbanner'){
 }
 
 /* ============================================================
+   Pawsly HQ: orders board + activity log
+   ============================================================ */
+const EV = {
+  placed:'Order placed', accepted:'Order accepted', paid:'Marked as paid', ready:'Marked as ready', done:'Marked as done',
+  wa_new_order_admin:'WhatsApp new-order alert to admin', wa_new_order_customer:'WhatsApp order message to customer',
+  wa_paid_admin:'WhatsApp paid alert to admin', wa_paid_customer:'WhatsApp payment message to customer',
+  wa_ready_customer:'WhatsApp ready message to customer',
+};
+const evLabel = e => (EV[e.event] || e.event) + (e.ok===false ? ' — FAILED' : (String(e.event).startsWith('wa_') ? ' — sent' : ''));
+const evWho = a => !a ? '' : a==='customer' ? 'customer' : a==='worker' ? 'system' : a==='system' ? 'system' : uname(a);
+const evTime = iso => new Date(iso).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const branchName = code => { const v = venue(code); return v ? v.name : (code||'-'); };
+
+function hqHead(sub){
+  return `<div class="dash-top"><div class="wrap wide">
+    <div class="dash-head">
+      <div><h2>Pawsly HQ</h2><p>${esc(sub)} · ${esc(uname(STORE.session.email))}</p></div>
+      ${hdrActions()}
+    </div>
+  </div></div>`;
+}
+function hqTabs(){
+  const t = k => `role="tab" aria-selected="${S.hqTab===k}" data-hqtab="${k}"`;
+  return `<div class="tabs" role="tablist">
+    <button ${t('orders')}>Orders</button>
+    <button ${t('overview')}>Overview</button>
+    <button ${t('activity')}>Activity log</button>
+  </div>`;
+}
+
+function obFiltered(){
+  const f = S.ob, tk = todayKey(), now = Date.now();
+  return DB.orders.filter(o=>{
+    if(f.venue!=='all' && o.venueCode!==f.venue) return false;
+    if(f.day==='today' && dayKey(o.createdAt)!==tk) return false;
+    if(f.day==='7' && now - new Date(o.createdAt).getTime() > 7*864e5) return false;
+    switch(f.status){
+      case 'active': return !o.done;
+      case 'new':    return !o.accepted && !o.done;
+      case 'unpaid': return !o.paid;
+      case 'ready':  return o.ready && !o.done;
+      case 'done':   return !!o.done;
+      default:       return true;
+    }
+  }).slice().reverse();
+}
+
+function obLogPanel(o){
+  const ev = S.events[o.id];
+  if(ev===undefined) return `<div class="note" style="margin-top:10px">Loading log…</div>`;
+  if(ev===null) return `<div class="note" style="margin-top:10px"><b>The log is not set up yet</b>Run the orders board setup SQL in Supabase to start recording it.</div>`;
+  if(!ev.length) return `<div class="note" style="margin-top:10px">No log entries for this order yet.</div>`;
+  return `<div style="margin-top:10px;border-top:1px dashed var(--line,#ddd);padding-top:8px">
+    ${ev.map(e=>`<p class="bowlline" style="margin:0 0 4px"><span style="color:var(--text-soft)">${esc(evTime(e.created_at))}</span> · ${e.ok===false?'<b style="color:var(--bad)">':'<b>'}${esc(evLabel(e))}</b>${e.actor?` · <span style="color:var(--text-soft)">${esc(evWho(e.actor))}</span>`:''}${e.ok===false&&e.detail?`<br><span style="color:var(--bad)">${esc(e.detail)}</span>`:''}</p>`).join('')}
+  </div>`;
+}
+
+function obCard(o){
+  const bowls = o.size ? orderBowls(o).map((b,i,a)=>`<p class="bowlline" style="margin:0 0 4px"><b>${esc(b.sizeName)} bowl${a.length>1?' '+(i+1):''}</b> · ${bowlText(b.pick)}${b.addons.length?' · <b>Add-ons:</b> '+esc(b.addons.map(x=>x.label).join(', ')):''}</p>`).join('') : '';
+  const chips = [
+    `<span class="chip neutral">${esc(branchName(o.venueCode))}</span>`,
+    o.paid ? '<span class="chip paid">Paid</span>' : (o.collect==='venue' ? '<span class="chip cash">Collect at cashier</span>' : `<span class="chip pending">${esc(o.paymentLabel||'Awaiting payment')}</span>`),
+    o.accepted ? '<span class="chip paid">Accepted</span>' : (o.done ? '' : '<span class="chip pending">New</span>'),
+    o.ready ? '<span class="chip paid">Ready</span>' : '',
+    o.done ? '<span class="chip neutral">Done</span>' : '',
+  ].filter(Boolean).join(' ');
+  const btn = (attr, label, cls) => `<button class="btn ${cls||'gold'} sm" ${attr}="${esc(o.id)}">${label}</button>`;
+  const actions = [
+    !o.done && !o.accepted ? btn('data-obaccept','Accept order') : '',
+    !o.done && !o.paid ? (o.collect==='venue' ? btn('data-cashpaid','Mark as paid') : btn('data-paid','Received (QR)')) : '',
+    !o.done && o.paid && !o.ready ? btn('data-ready','Mark as ready') : '',
+    !o.done && o.ready ? btn('data-obdone','Done (collected)') : '',
+    btn('data-oblog', S.obLog===o.id ? 'Hide log' : 'Log', 'ghost'),
+  ].filter(Boolean).join(' ');
+  return `
+  <div class="card">
+    <div class="row" style="align-items:center"><span style="font-family:var(--display);font-size:22px;font-weight:800">${esc(o.code)}</span><span style="color:var(--text-soft)">${esc(fmtDay(dayKey(o.createdAt)))} · ${fmtTime(o.createdAt)}</span></div>
+    <p class="bowlline" style="margin:2px 0 8px">${esc(o.cust.dog||'')}${o.cust.dog&&o.cust.name?' · ':''}${esc(o.cust.name||'')}</p>
+    ${bowls}
+    ${(o.snacks||[]).length ? `<p class="bowlline" style="margin:0 0 4px"><b>Treats:</b> ${esc(o.snacks.map(x=>x.label+' ×'+x.qty).join(', '))}</p>` : ''}
+    ${o.note ? `<p class="bowlline" style="margin:0 0 4px"><b>Note:</b> ${esc(o.note)}</p>` : ''}
+    <div class="row" style="margin-top:8px;align-items:center">
+      <span>${chips}</span>
+      <span style="font-weight:900;font-size:17px">${rp(o.total)}</span>
+    </div>
+    ${!o.paid && o.collect!=='venue' ? `<p class="bowlline" style="margin:6px 0 0">QR payment: check for exactly <b>${rp(o.payTotal||o.total)}</b></p>` : ''}
+    <div class="inline" style="margin-top:10px">${actions}</div>
+    ${S.obLog===o.id ? obLogPanel(o) : ''}
+  </div>`;
+}
+
+function viewHQOrders(){
+  const f = S.ob, list = obFiltered();
+  const td = DB.orders.filter(o=>dayKey(o.createdAt)===todayKey());
+  const cNew = td.filter(o=>!o.accepted && !o.done).length;
+  const cUnpaid = td.filter(o=>!o.paid).length;
+  const cReady = td.filter(o=>o.ready && !o.done).length;
+  const cDone = td.filter(o=>o.done).length;
+  const sel = (key, opts) => `<select data-ob="${key}">${opts.map(([k,l])=>`<option value="${esc(k)}" ${f[key]===k?'selected':''}>${esc(l)}</option>`).join('')}</select>`;
+  return `${hqHead('All branches · order board')}
+  <div class="wrap wide">
+    ${pwPanel()}
+    ${hqTabs()}
+    <div class="kpis">
+      <div class="kpi hero"><div class="k">New today</div><div class="v">${cNew}</div><div class="n">not accepted yet</div></div>
+      <div class="kpi"><div class="k">Unpaid today</div><div class="v">${cUnpaid}</div></div>
+      <div class="kpi"><div class="k">Ready today</div><div class="v">${cReady}</div><div class="n">waiting for pick-up</div></div>
+      <div class="kpi"><div class="k">Done today</div><div class="v">${cDone}</div></div>
+    </div>
+    <div class="step"><b>Orders</b><i>${list.length} shown · newest first</i></div>
+    <div class="card">
+      <div class="grid2" style="grid-template-columns:1fr 1fr 1fr">
+        <label class="field" style="margin:0"><span>Branch</span>${sel('venue',[['all','All branches'],...DB.venues.map(v=>[v.code,v.name])])}</label>
+        <label class="field" style="margin:0"><span>Status</span>${sel('status',[['active','Open orders'],['new','New (not accepted)'],['unpaid','Unpaid'],['ready','Ready'],['done','Done'],['all','All']])}</label>
+        <label class="field" style="margin:0"><span>Period</span>${sel('day',[['today','Today'],['7','Last 7 days'],['all','All']])}</label>
+      </div>
+    </div>
+    ${list.length ? list.slice(0,100).map(obCard).join('') : `<div class="card"><div class="empty"><b>No orders match</b>New orders appear here by themselves.</div></div>`}
+    ${list.length>100 ? `<p class="foot">Showing the newest 100. Narrow the filters to see more.</p>` : ''}
+    <p class="foot">Updates every 20 seconds.</p>
+  </div>`;
+}
+
+function viewHQActivity(){
+  const rows = S.activity || [];
+  return `${hqHead('All branches · activity log')}
+  <div class="wrap wide">
+    ${pwPanel()}
+    ${hqTabs()}
+    <div class="step"><b>Activity log</b><i>latest ${rows.length} entries</i></div>
+    <div class="inline" style="margin-bottom:10px"><button class="btn ghost sm" data-actrefresh="1">Refresh</button></div>
+    ${S.activityErr ? `<div class="note"><b>The log is not set up yet</b>Run the orders board setup SQL in Supabase to start recording it.</div>` : ''}
+    <div class="card" style="padding:14px 10px">
+      ${rows.length ? `<div class="tscroll"><table>
+        <thead><tr><th>Time</th><th>Branch</th><th>Order</th><th>Event</th><th>By</th></tr></thead>
+        <tbody>${rows.map(e=>`<tr>
+          <td>${esc(evTime(e.created_at))}</td><td>${esc(branchName(e.venue_code))}</td><td><b>${esc(e.order_code||'')}</b></td>
+          <td>${e.ok===false?'<b style="color:var(--bad)">':'<span>'}${esc(evLabel(e))}${e.ok===false&&e.detail?' · '+esc(e.detail):''}${e.ok===false?'</b>':'</span>'}</td>
+          <td>${esc(evWho(e.actor))}</td></tr>`).join('')}</tbody>
+      </table></div>` : `<div class="empty"><b>No entries yet</b>Actions on orders will be listed here.</div>`}
+    </div>
+  </div>`;
+}
+
+/* ============================================================
    Pawsly HQ
    ============================================================ */
 function viewHQ(){
+  if(S.hqTab==='orders') return viewHQOrders();
+  if(S.hqTab==='activity') return viewHQActivity();
   const all = DB.orders;
   const t = totals(all);
   const today = totals(all.filter(o=>dayKey(o.createdAt)===todayKey()));
@@ -1870,6 +2051,7 @@ function viewHQ(){
 
   <div class="wrap wide">
     ${pwPanel()}
+    ${hqTabs()}
     <div class="kpis">
       <div class="kpi hero"><div class="k">Revenue today</div><div class="v">${rpk(today.gmv)}</div><div class="n">${today.n} orders across all branches</div></div>
       <div class="kpi"><div class="k">Revenue, all time</div><div class="v">${rpk(t.gmv)}</div><div class="n">${t.n} orders</div></div>
@@ -2159,6 +2341,14 @@ document.addEventListener('click', async (e)=>{
     const err = await STORE.payOrder(d.cashpaid);
     render(); toast(err ? 'Could not mark as paid: '+err : 'Marked as paid'); return;
   }
+  if(d.hqtab){ S.hqTab = d.hqtab; if(d.hqtab==='activity') await STORE.loadActivity(); render(); window.scrollTo(0,0); return; }
+  if(d.actrefresh){ await STORE.loadActivity(); render(); return; }
+  if(d.obaccept){ const err = await STORE.setStage(d.obaccept, 'accepted'); render(); toast(err ? 'Could not accept: '+err : 'Order accepted'); return; }
+  if(d.obdone){ const err = await STORE.setStage(d.obdone, 'done'); render(); toast(err ? 'Could not mark as done: '+err : 'Order marked as done'); return; }
+  if(d.oblog){
+    if(S.obLog===d.oblog){ S.obLog = null; render(); return; }
+    S.obLog = d.oblog; await STORE.loadEvents(d.oblog); render(); return;
+  }
   if(d.ready){
     const err = await STORE.markReady(d.ready);
     render(); toast(err ? 'Could not mark as ready: '+err : 'Marked as ready. The customer is being notified'); return;
@@ -2295,6 +2485,8 @@ document.addEventListener('click', async (e)=>{
 });
 
 document.addEventListener('change', async (e)=>{
+  const obk = e.target.dataset.ob;
+  if(obk){ S.ob[obk] = e.target.value; render(); return; }
   const rk = e.target.dataset.rep;
   if(rk){ S.rep[rk] = e.target.value; render(); return; }
   const r = e.target.dataset.rate;
